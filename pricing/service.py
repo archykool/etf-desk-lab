@@ -1,4 +1,4 @@
-"""Lab 2 · Step 1.8  Pricing service.
+"""Lab 2 · Steps 1.8 + 1.9  Pricing service with alerts.
 Consume ticks from the replayer's queue, keep the last known price of every constituent,
 recompute iNAV + quote on each tick, and write results to DuckDB in batches.
 
@@ -11,6 +11,7 @@ import time
 import duckdb
 import pandas as pd
 
+from monitoring.alerts import AlertEngine
 from pricing.engine import inav, premium_bps, quote
 from replayer.replay import load_day, replay
 
@@ -18,6 +19,7 @@ DB = "data/live.duckdb"
 COLS = {
     "ticks": ["event_ts", "ticker", "px", "latency_ms"],
     "inav":  ["event_ts", "inav", "labx_px", "premium_bps", "bid", "ask", "n_priced"],
+    "alerts": ["event_ts", "rule", "subject", "state", "value", "detail"],
 }
 
 
@@ -38,6 +40,8 @@ class Store:
                          "px double, latency_ms double)")
         self.con.execute("create or replace table inav(event_ts timestamptz, inav double, labx_px double, "
                          "premium_bps double, bid double, ask double, n_priced integer)")
+        self.con.execute("create or replace table alerts(event_ts timestamptz, rule varchar, subject varchar, "
+                         "state varchar, value double, detail varchar)")
         self.buf = {t: [] for t in COLS}
         self.batch = batch
 
@@ -90,15 +94,25 @@ def summary(con) -> None:
                             round(min(premium_bps), 1) as prem_min, round(max(premium_bps), 1) as prem_max,
                             count(*) filter (where abs(premium_bps) > 25) as rows_over_25bp
                      from inav"""))
+    print(con.sql("""select strftime(event_ts at time zone 'America/New_York', '%H:%M') as et,
+                            rule, subject, state, round(value, 1) as value, detail
+                     from alerts order by event_ts, rule"""))
 
 
 async def main(day: str, speed: float) -> None:
     basket, cash = load_basket()
     ticks = load_day(day)
     store = Store()
+
+    def emit(a):                                   # alert sink: console now, DuckDB at flush
+        et = a[0].tz_convert("America/New_York").strftime("%H:%M")
+        print(f"[{et} ET] {a[3]:5} {a[1]:<20} {a[2]:<6} {a[4]:8.1f}  {a[5]}")
+        store.add("alerts", a)
+
+    alerts = AlertEngine(basket, emit)
     q: asyncio.Queue = asyncio.Queue(maxsize=10_000)
     print(f"{day}: {len(ticks):,} ticks, {len(basket)} constituents, cash {cash:,.0f}, speed x{speed:g}")
-    await asyncio.gather(replay(q, ticks, speed), price_stream(q, basket, cash, store))
+    await asyncio.gather(replay(q, ticks, speed), price_stream(q, basket, cash, store, on_tick=alerts.on_tick))
     summary(store.con)
     store.con.close()
 
