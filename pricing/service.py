@@ -1,8 +1,9 @@
-"""Lab 2 · Steps 1.8 + 1.9  Pricing service with alerts.
+"""Lab 2 + 5 · Steps 1.8, 1.9, 1.11  Pricing service with alerts and fault injection.
 Consume ticks from the replayer's queue, keep the last known price of every constituent,
 recompute iNAV + quote on each tick, and write results to DuckDB in batches.
 
 Run from the project root:  python -m pricing.service --day 2026-12-15 --speed 600
+With a fault:               python -m pricing.service --day 2026-12-15 --speed 600 --chaos split:NVDA:10:13:00
 """
 import argparse
 import asyncio
@@ -11,6 +12,7 @@ import time
 import duckdb
 import pandas as pd
 
+from chaos.inject import Chaos
 from monitoring.alerts import AlertEngine
 from pricing.engine import inav, premium_bps, quote
 from replayer.replay import load_day, replay
@@ -60,11 +62,13 @@ class Store:
 
 
 async def price_stream(q: asyncio.Queue, basket: dict[str, int], cash: float, store: Store,
-                       inventory: int = 0, on_tick=None) -> None:
+                       inventory: int = 0, on_tick=None, chaos: Chaos | None = None) -> None:
     """Consumer: one tick in -> state update -> iNAV + quote -> rows out."""
     last_px: dict[str, float] = {}           # last known price per constituent (spec section 5)
     labx = None
     while (m := await q.get()) is not None:
+        if chaos and (m := await chaos.apply(m)) is None:        # Lab 5: a dropped tick never arrives
+            continue
         t, px, ts = m["ticker"], m["px"], m["event_ts"]
         if t == "LABX":
             labx = px
@@ -99,7 +103,7 @@ def summary(con) -> None:
                      from alerts order by event_ts, rule"""))
 
 
-async def main(day: str, speed: float) -> None:
+async def main(day: str, speed: float, faults: list[str]) -> None:
     basket, cash = load_basket()
     ticks = load_day(day)
     store = Store()
@@ -112,7 +116,8 @@ async def main(day: str, speed: float) -> None:
     alerts = AlertEngine(basket, emit)
     q: asyncio.Queue = asyncio.Queue(maxsize=10_000)
     print(f"{day}: {len(ticks):,} ticks, {len(basket)} constituents, cash {cash:,.0f}, speed x{speed:g}")
-    await asyncio.gather(replay(q, ticks, speed), price_stream(q, basket, cash, store, on_tick=alerts.on_tick))
+    await asyncio.gather(replay(q, ticks, speed), price_stream(q, basket, cash, store, on_tick=alerts.on_tick,
+                                                         chaos=Chaos(faults, day)))
     summary(store.con)
     store.con.close()
 
@@ -121,5 +126,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--day", default="2026-12-15")
     ap.add_argument("--speed", type=float, default=60.0)
+    ap.add_argument("--chaos", action="append", default=[],
+                    help="stall:NVDA:11:00:15 | split:NVDA:10:13:00 | latency:50:10:30:10 (repeatable)")
     a = ap.parse_args()
-    asyncio.run(main(a.day, a.speed))
+    asyncio.run(main(a.day, a.speed, a.chaos))
