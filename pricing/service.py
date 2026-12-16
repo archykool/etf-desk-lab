@@ -1,0 +1,111 @@
+"""Lab 2 · Step 1.8  Pricing service.
+Consume ticks from the replayer's queue, keep the last known price of every constituent,
+recompute iNAV + quote on each tick, and write results to DuckDB in batches.
+
+Run from the project root:  python -m pricing.service --day 2026-12-15 --speed 600
+"""
+import argparse
+import asyncio
+import time
+
+import duckdb
+import pandas as pd
+
+from pricing.engine import inav, premium_bps, quote
+from replayer.replay import load_day, replay
+
+DB = "data/live.duckdb"
+COLS = {
+    "ticks": ["event_ts", "ticker", "px", "latency_ms"],
+    "inav":  ["event_ts", "inav", "labx_px", "premium_bps", "bid", "ask", "n_priced"],
+}
+
+
+def load_basket(path: str = "data/basket.csv") -> tuple[dict[str, int], float]:
+    """basket.csv holds a CASH row; split it out so the engine only sees real stocks."""
+    b = pd.read_csv(path)
+    shares = dict(zip(b["ticker"], b["shares_per_cu"].astype(int)))
+    cash = float(shares.pop("CASH", 0))
+    return shares, cash
+
+
+class Store:
+    """Buffers rows in memory and writes them to DuckDB in batches (row-by-row inserts are slow)."""
+
+    def __init__(self, path: str = DB, batch: int = 500):
+        self.con = duckdb.connect(path)
+        self.con.execute("create or replace table ticks(event_ts timestamptz, ticker varchar, "
+                         "px double, latency_ms double)")
+        self.con.execute("create or replace table inav(event_ts timestamptz, inav double, labx_px double, "
+                         "premium_bps double, bid double, ask double, n_priced integer)")
+        self.buf = {t: [] for t in COLS}
+        self.batch = batch
+
+    def add(self, table: str, row: tuple) -> None:
+        self.buf[table].append(row)
+        if len(self.buf[table]) >= self.batch:
+            self.flush(table)
+
+    def flush(self, table: str | None = None) -> None:
+        for t in [table] if table else list(self.buf):
+            if self.buf[t]:
+                self.con.register("batch_df", pd.DataFrame(self.buf[t], columns=COLS[t]))
+                self.con.execute(f"insert into {t} select * from batch_df")
+                self.con.unregister("batch_df")
+                self.buf[t].clear()
+
+
+async def price_stream(q: asyncio.Queue, basket: dict[str, int], cash: float, store: Store,
+                       inventory: int = 0, on_tick=None) -> None:
+    """Consumer: one tick in -> state update -> iNAV + quote -> rows out."""
+    last_px: dict[str, float] = {}           # last known price per constituent (spec section 5)
+    labx = None
+    while (m := await q.get()) is not None:
+        t, px, ts = m["ticker"], m["px"], m["event_ts"]
+        if t == "LABX":
+            labx = px
+        else:
+            last_px[t] = px
+        fair = inav(basket, last_px, cash) if len(last_px) == len(basket) else None
+        row = None
+        if fair is not None and labx is not None:
+            bid, ask = quote(fair, inventory)
+            row = (ts, fair, labx, premium_bps(labx, fair), bid, ask, len(last_px))
+        latency_ms = (time.perf_counter() - m["sent"]) * 1000     # sent by replayer -> priced
+        store.add("ticks", (ts, t, px, latency_ms))
+        if row:
+            store.add("inav", row)
+        if on_tick:                                               # Lab 2 step 1.9 plugs alerts in here
+            on_tick(m, last_px, fair, labx, row, latency_ms)
+    store.flush()
+
+
+def summary(con) -> None:
+    print(con.sql("""select count(*) as ticks,
+                            round(avg(latency_ms), 3) as avg_ms,
+                            round(quantile_cont(latency_ms, 0.99), 3) as p99_ms
+                     from ticks"""))
+    print(con.sql("""select count(*) as inav_rows,
+                            round(min(inav), 2) as inav_min, round(max(inav), 2) as inav_max,
+                            round(min(premium_bps), 1) as prem_min, round(max(premium_bps), 1) as prem_max,
+                            count(*) filter (where abs(premium_bps) > 25) as rows_over_25bp
+                     from inav"""))
+
+
+async def main(day: str, speed: float) -> None:
+    basket, cash = load_basket()
+    ticks = load_day(day)
+    store = Store()
+    q: asyncio.Queue = asyncio.Queue(maxsize=10_000)
+    print(f"{day}: {len(ticks):,} ticks, {len(basket)} constituents, cash {cash:,.0f}, speed x{speed:g}")
+    await asyncio.gather(replay(q, ticks, speed), price_stream(q, basket, cash, store))
+    summary(store.con)
+    store.con.close()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--day", default="2026-12-15")
+    ap.add_argument("--speed", type=float, default=60.0)
+    a = ap.parse_args()
+    asyncio.run(main(a.day, a.speed))
