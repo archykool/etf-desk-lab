@@ -8,6 +8,8 @@ With a fault:               python -m pricing.service --day 2026-12-15 --speed 6
 import argparse
 import asyncio
 import os
+import queue
+import threading
 import time
 from pathlib import Path
 
@@ -46,9 +48,13 @@ def load_basket(path: str = "data/basket.csv") -> tuple[dict[str, int], float]:
 
 
 class Store:
-    """Buffers rows in memory and writes them to DuckDB in batches (row-by-row inserts are slow)."""
+    """Buffers rows in memory and writes them to DuckDB in batches (row-by-row inserts are slow).
 
-    def __init__(self, path: str = DB, batch: int = 500):
+    io="sync":   flush and snapshot run inside the pricing loop, so every write stalls pricing.
+    io="thread": the pricing loop only hands rows to a queue; a background writer thread owns the
+                 DuckDB connection and does all flushes and snapshots (I/O off the hot path)."""
+
+    def __init__(self, path: str = DB, batch: int = 500, io: str = "thread"):
         self.con = duckdb.connect(path)
         self.con.execute("create or replace table ticks(event_ts timestamptz, ticker varchar, "
                          "px double, latency_ms double)")
@@ -60,13 +66,53 @@ class Store:
         self.batch = batch
         self.last_snap = 0.0
         SNAP_DIR.mkdir(parents=True, exist_ok=True)
+        self.io = io
+        if io == "thread":
+            self.q: queue.Queue = queue.Queue()
+            self.writer = threading.Thread(target=self._writer_loop, name="db-writer", daemon=True)
+            self.writer.start()
+
+    def _writer_loop(self) -> None:
+        """Runs in its own thread: the only code that touches the DuckDB connection."""
+        while True:
+            try:
+                item = self.q.get(timeout=0.5)
+            except queue.Empty:
+                item = None
+            if item == "STOP":
+                self._flush_now()
+                self.publish_snapshot()
+                return
+            if item is not None:
+                table, row = item
+                self.buf[table].append(row)
+                if len(self.buf[table]) < self.batch:
+                    continue
+            self._flush_now()
+
+    def close(self) -> None:
+        """End of day: drain the writer (thread mode) or flush directly (sync mode)."""
+        if self.io == "thread":
+            self.q.put("STOP")
+            self.writer.join()
+        else:
+            self._flush_now()
+            self.publish_snapshot()
 
     def add(self, table: str, row: tuple) -> None:
+        if self.io == "thread":
+            self.q.put((table, row))                  # O(1) hand-off; the hot path never waits for disk
+            return
         self.buf[table].append(row)
         if len(self.buf[table]) >= self.batch:
-            self.flush(table)
+            self._flush_now(table)
 
     def flush(self, table: str | None = None) -> None:
+        """Called by the pricing loop at end of stream; a no-op in thread mode (close() drains)."""
+        if self.io == "sync":
+            self._flush_now(table)
+
+    def _flush_now(self, table: str | None = None) -> None:
         for t in [table] if table else list(self.buf):
             if self.buf[t]:
                 self.con.register("batch_df", pd.DataFrame(self.buf[t], columns=COLS[t]))
@@ -91,7 +137,7 @@ async def price_stream(q: asyncio.Queue, basket: dict[str, int], cash: float, st
     """Consumer: one tick in -> state update -> iNAV + quote -> rows out."""
     last_px: dict[str, float] = {}           # last known price per constituent (spec section 5)
     labx = None
-    n, window, last_hb = 0, [], None
+    n, window, last_hb, last_hb_ts = 0, [], None, None
     while (m := await q.get()) is not None:
         if chaos and (m := await chaos.apply(m)) is None:        # Lab 5: a dropped tick never arrives
             continue
@@ -113,9 +159,11 @@ async def price_stream(q: asyncio.Queue, basket: dict[str, int], cash: float, st
             on_tick(m, last_px, fair, labx, row, latency_ms)
         n += 1
         window.append(latency_ms)
-        et = ts.tz_convert("America/New_York")
-        if et.minute % 15 == 0 and et.strftime("%H:%M") != last_hb:   # heartbeat every 15 market minutes
-            last_hb = et.strftime("%H:%M")
+        # heartbeat every 15 market minutes. Check the cheap UTC minute first (ET is a whole-hour offset);
+        # tz_convert + strftime on every tick showed up as ~10% of CPU in the py-spy profile.
+        if ts.minute % 15 == 0 and ts != last_hb_ts:
+            last_hb_ts = ts
+            last_hb = ts.tz_convert("America/New_York").strftime("%H:%M")
             window.sort()
             log(f"{last_hb} ET INFO heartbeat ticks={n} queue={q.qsize()} "
                 f"p99_ms_15m={window[int(len(window) * 0.99) - 1 if len(window) > 1 else 0]:.1f} "
@@ -139,10 +187,12 @@ def summary(con) -> None:
                      from alerts order by event_ts, rule"""))
 
 
-async def main(day: str, speed: float, faults: list[str]) -> None:
+async def main(day: str, speed: float, faults: list[str], until: str | None = None, io: str = "thread") -> None:
     basket, cash = load_basket()
     ticks = load_day(day)
-    store = Store()
+    if until:                                     # stop the day early, mid-incident (used by the evaluation)
+        ticks = ticks[ticks["ts"].dt.tz_convert("America/New_York").dt.strftime("%H:%M") <= until]
+    store = Store(io=io)
 
     def emit(a):                                   # alert sink: console + service log now, DuckDB at flush
         et = a[0].tz_convert("America/New_York").strftime("%H:%M")
@@ -158,8 +208,7 @@ async def main(day: str, speed: float, faults: list[str]) -> None:
     log(f"09:30 ET INFO pricing service start day={day} constituents={len(basket)} cash={cash:,.0f}")
     await asyncio.gather(replay(q, ticks, speed), price_stream(q, basket, cash, store, on_tick=alerts.on_tick,
                                                          chaos=Chaos(faults, day)))
-    store.flush()
-    store.publish_snapshot()                       # final end-of-day snapshot
+    store.close()                                 # final flush + end-of-day snapshot
     summary(store.con)
     store.con.close()
 
@@ -170,5 +219,8 @@ if __name__ == "__main__":
     ap.add_argument("--speed", type=float, default=60.0)
     ap.add_argument("--chaos", action="append", default=[],
                     help="stall:NVDA:11:00:15 | split:NVDA:10:13:00 | latency:50:10:30:10 (repeatable)")
+    ap.add_argument("--until", help="stop replay after this ET time, HH:MM")
+    ap.add_argument("--io", choices=["thread", "sync"], default="thread",
+                    help="thread = DB writes in a background thread (default); sync = old behaviour")
     a = ap.parse_args()
-    asyncio.run(main(a.day, a.speed, a.chaos))
+    asyncio.run(main(a.day, a.speed, a.chaos, a.until, a.io))
