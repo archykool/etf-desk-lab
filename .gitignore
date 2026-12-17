@@ -1,2 +1,3 @@
 data/live.duckdb
 data/snap/
+__pycache__/
