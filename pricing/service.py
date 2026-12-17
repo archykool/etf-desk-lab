@@ -7,7 +7,9 @@ With a fault:               python -m pricing.service --day 2026-12-15 --speed 6
 """
 import argparse
 import asyncio
+import os
 import time
+from pathlib import Path
 
 import duckdb
 import pandas as pd
@@ -18,6 +20,9 @@ from pricing.engine import inav, premium_bps, quote
 from replayer.replay import load_day, replay
 
 DB = "data/live.duckdb"
+SNAP_DIR = Path("data/snap")
+SNAPSHOT_TABLES = ["ticks", "inav", "alerts"]   # allow-list for the agent; client_blocks is never here
+SNAPSHOT_EVERY_SEC = 2.0                       # wall-clock seconds between snapshots
 COLS = {
     "ticks": ["event_ts", "ticker", "px", "latency_ms"],
     "inav":  ["event_ts", "inav", "labx_px", "premium_bps", "bid", "ask", "n_priced"],
@@ -46,6 +51,8 @@ class Store:
                          "state varchar, value double, detail varchar)")
         self.buf = {t: [] for t in COLS}
         self.batch = batch
+        self.last_snap = 0.0
+        SNAP_DIR.mkdir(parents=True, exist_ok=True)
 
     def add(self, table: str, row: tuple) -> None:
         self.buf[table].append(row)
@@ -59,6 +66,17 @@ class Store:
                 self.con.execute(f"insert into {t} select * from batch_df")
                 self.con.unregister("batch_df")
                 self.buf[t].clear()
+        if time.monotonic() - self.last_snap >= SNAPSHOT_EVERY_SEC:
+            self.publish_snapshot()
+
+    def publish_snapshot(self) -> None:
+        """The writer publishes a read-only copy of allow-listed tables for the agent.
+        Write to a temp file, then rename: a reader never sees a half-written file."""
+        for t in SNAPSHOT_TABLES:
+            tmp = SNAP_DIR / f"{t}.tmp.parquet"
+            self.con.execute(f"copy {t} to '{tmp.as_posix()}' (format parquet)")
+            os.replace(tmp, SNAP_DIR / f"{t}.parquet")
+        self.last_snap = time.monotonic()
 
 
 async def price_stream(q: asyncio.Queue, basket: dict[str, int], cash: float, store: Store,
@@ -118,6 +136,8 @@ async def main(day: str, speed: float, faults: list[str]) -> None:
     print(f"{day}: {len(ticks):,} ticks, {len(basket)} constituents, cash {cash:,.0f}, speed x{speed:g}")
     await asyncio.gather(replay(q, ticks, speed), price_stream(q, basket, cash, store, on_tick=alerts.on_tick,
                                                          chaos=Chaos(faults, day)))
+    store.flush()
+    store.publish_snapshot()                       # final end-of-day snapshot
     summary(store.con)
     store.con.close()
 
