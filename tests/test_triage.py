@@ -64,3 +64,19 @@ def test_tool_budget_forces_an_answer():
     r, client = run(script, max_calls=3)
     assert client.sent[-1]["tool_choice"] == {"type": "none"}
     assert r["n_tool_calls"] == 3
+
+
+def test_hard_cap_when_one_turn_asks_for_many_tools():
+    many = [tool("get_metrics", {"name": n}, i) for i, n in enumerate(["latency", "premium", "staleness", "moves"])]
+    r, client = run([[tool("get_alerts", {}, 9)], many, [text(json.dumps(GOOD))]], max_calls=3)
+    assert r["n_tool_calls"] == 3                       # 1 + 2 of the 4; the other 2 were not run
+    last_user = client.sent[-1]["messages"][-2]["content"]
+    assert sum(b.get("is_error", False) for b in last_user if b["type"] == "tool_result") == 2
+    assert any(b["type"] == "text" and "budget used up" in b["text"] for b in last_user)
+
+
+def test_records_why_validation_failed():
+    bad = dict(GOOD)
+    del bad["affected"]
+    r, _ = run([[text(json.dumps(bad))], [text(json.dumps(GOOD))]])
+    assert "affected" in r["first_error"]

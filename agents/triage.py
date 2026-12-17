@@ -41,6 +41,9 @@ Rules:
   actions for the human engineer instead. request_restart_replayer only files a request.
 - Several alerts can be unrelated. Say which ones are not part of the main incident.
 - Times in tool output marked "et" are US Eastern clock times.
+- You have a limited tool budget. When it runs out, give your best diagnosis from the evidence you
+  have, with a lower confidence if unsure, or incident_type "unknown". Never end without the JSON.
+- Keep the JSON short: at most 6 evidence items and 6 actions, one sentence each.
 
 When you are done, reply with ONLY a JSON object, no prose, with these keys:
 incident_type: one of "feed_stall", "unapplied_split", "latency_spike", "market_dislocation", "unknown"
@@ -78,12 +81,13 @@ async def investigate(client, call_tool, tools: list[dict], question: str = QUES
                       model: str = MODEL, max_calls: int = MAX_TOOL_CALLS) -> dict:
     """The agent loop. `call_tool(name, args) -> str` is injected, so tests can run it without MCP."""
     msgs = [{"role": "user", "content": question}]
-    trace, tokens_in, tokens_out, fixed_once = [], 0, 0, False
+    trace, tokens_in, tokens_out, fixed_once, first_error = [], 0, 0, False, None
     t0 = time.perf_counter()
     while True:
         tool_choice = {"type": "none"} if len(trace) >= max_calls else {"type": "auto"}
         resp = client.messages.create(model=model, system=SYSTEM, tools=tools, tool_choice=tool_choice,
-                                      max_tokens=2000, messages=msgs)
+                                      max_tokens=4000, messages=msgs)
+        stop_reason = getattr(resp, "stop_reason", None)   # "max_tokens" means the answer was cut off
         tokens_in += resp.usage.input_tokens
         tokens_out += resp.usage.output_tokens
         msgs.append({"role": "assistant", "content": resp.content})
@@ -92,9 +96,16 @@ async def investigate(client, call_tool, tools: list[dict], question: str = QUES
         if calls:                                       # the model wants evidence: run its tools
             results = []
             for c in calls:
+                if len(trace) >= max_calls:             # hard cap, even when one turn asks for several tools
+                    results.append({"type": "tool_result", "tool_use_id": c.id, "is_error": True,
+                                    "content": "Not run: tool budget used up."})
+                    continue
                 out = await call_tool(c.name, c.input)
                 trace.append({"tool": c.name, "input": c.input, "chars": len(out)})
                 results.append({"type": "tool_result", "tool_use_id": c.id, "content": out[:4000]})
+            if len(trace) >= max_calls:                 # say so explicitly, or the model may refuse to answer
+                results.append({"type": "text", "text": "Tool budget used up. Reply now with the JSON "
+                                "diagnosis from the evidence you have; lower confidence or use 'unknown' if unsure."})
             msgs.append({"role": "user", "content": results})
             continue
 
@@ -107,13 +118,15 @@ async def investigate(client, call_tool, tools: list[dict], question: str = QUES
                 diagnosis = None
                 break
             fixed_once = True
+            first_error = f"stop_reason={stop_reason}; " + " | ".join(str(e).splitlines()[:4])[:600]
             msgs.append({"role": "user", "content": f"Your JSON did not validate:\n{e}\nReply with the corrected JSON only."})
 
     return {
         "model": model, "question": question,
         "diagnosis": diagnosis.model_dump() if diagnosis else None,
         "raw_final_text": None if diagnosis else text,
-        "tool_calls": trace, "n_tool_calls": len(trace), "self_corrected": fixed_once,
+        "tool_calls": trace, "n_tool_calls": len(trace), "self_corrected": fixed_once, "first_error": first_error,
+        "final_stop_reason": stop_reason,
         "seconds": round(time.perf_counter() - t0, 1),
         "tokens_in": tokens_in, "tokens_out": tokens_out,
         "est_cost_usd": round(tokens_in / 1e6 * PRICE_IN + tokens_out / 1e6 * PRICE_OUT, 4),
