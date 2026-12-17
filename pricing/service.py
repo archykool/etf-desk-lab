@@ -23,6 +23,13 @@ DB = "data/live.duckdb"
 SNAP_DIR = Path("data/snap")
 SNAPSHOT_TABLES = ["ticks", "inav", "alerts"]   # allow-list for the agent; client_blocks is never here
 SNAPSHOT_EVERY_SEC = 2.0                       # wall-clock seconds between snapshots
+LOG = Path("runs/service.log")                 # operational log the agent can tail (never mentions chaos)
+
+
+def log(line: str) -> None:
+    LOG.parent.mkdir(exist_ok=True)
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
 COLS = {
     "ticks": ["event_ts", "ticker", "px", "latency_ms"],
     "inav":  ["event_ts", "inav", "labx_px", "premium_bps", "bid", "ask", "n_priced"],
@@ -84,6 +91,7 @@ async def price_stream(q: asyncio.Queue, basket: dict[str, int], cash: float, st
     """Consumer: one tick in -> state update -> iNAV + quote -> rows out."""
     last_px: dict[str, float] = {}           # last known price per constituent (spec section 5)
     labx = None
+    n, window, last_hb = 0, [], None
     while (m := await q.get()) is not None:
         if chaos and (m := await chaos.apply(m)) is None:        # Lab 5: a dropped tick never arrives
             continue
@@ -103,6 +111,16 @@ async def price_stream(q: asyncio.Queue, basket: dict[str, int], cash: float, st
             store.add("inav", row)
         if on_tick:                                               # Lab 2 step 1.9 plugs alerts in here
             on_tick(m, last_px, fair, labx, row, latency_ms)
+        n += 1
+        window.append(latency_ms)
+        et = ts.tz_convert("America/New_York")
+        if et.minute % 15 == 0 and et.strftime("%H:%M") != last_hb:   # heartbeat every 15 market minutes
+            last_hb = et.strftime("%H:%M")
+            window.sort()
+            log(f"{last_hb} ET INFO heartbeat ticks={n} queue={q.qsize()} "
+                f"p99_ms_15m={window[int(len(window) * 0.99) - 1 if len(window) > 1 else 0]:.1f} "
+                f"priced={len(last_px)}/{len(basket)}")
+            window = []
     store.flush()
 
 
@@ -126,14 +144,18 @@ async def main(day: str, speed: float, faults: list[str]) -> None:
     ticks = load_day(day)
     store = Store()
 
-    def emit(a):                                   # alert sink: console now, DuckDB at flush
+    def emit(a):                                   # alert sink: console + service log now, DuckDB at flush
         et = a[0].tz_convert("America/New_York").strftime("%H:%M")
-        print(f"[{et} ET] {a[3]:5} {a[1]:<20} {a[2]:<6} {a[4]:8.1f}  {a[5]}")
+        line = f"{a[3]:5} {a[1]:<20} {a[2]:<6} {a[4]:8.1f}  {a[5]}"
+        print(f"[{et} ET] {line}")
+        log(f"{et} ET ALERT {line}")
         store.add("alerts", a)
 
     alerts = AlertEngine(basket, emit)
     q: asyncio.Queue = asyncio.Queue(maxsize=10_000)
     print(f"{day}: {len(ticks):,} ticks, {len(basket)} constituents, cash {cash:,.0f}, speed x{speed:g}")
+    LOG.unlink(missing_ok=True)                   # one log per replayed day
+    log(f"09:30 ET INFO pricing service start day={day} constituents={len(basket)} cash={cash:,.0f}")
     await asyncio.gather(replay(q, ticks, speed), price_stream(q, basket, cash, store, on_tick=alerts.on_tick,
                                                          chaos=Chaos(faults, day)))
     store.flush()
