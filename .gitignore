@@ -1,3 +1,4 @@
 data/live.duckdb
 data/snap/
 __pycache__/
+data/recon.duckdb
