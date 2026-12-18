@@ -78,14 +78,16 @@ def extract_json(text: str) -> str:
 
 
 async def investigate(client, call_tool, tools: list[dict], question: str = QUESTION,
-                      model: str = MODEL, max_calls: int = MAX_TOOL_CALLS) -> dict:
-    """The agent loop. `call_tool(name, args) -> str` is injected, so tests can run it without MCP."""
+                      model: str = MODEL, max_calls: int = MAX_TOOL_CALLS,
+                      system: str = SYSTEM, schema: type[BaseModel] = Diagnosis) -> dict:
+    """The agent loop. `call_tool(name, args) -> str` is injected, so tests can run it without MCP.
+    system + schema make it reusable: the recon agent passes its own instructions and output model."""
     msgs = [{"role": "user", "content": question}]
     trace, tokens_in, tokens_out, fixed_once, first_error = [], 0, 0, False, None
     t0 = time.perf_counter()
     while True:
         tool_choice = {"type": "none"} if len(trace) >= max_calls else {"type": "auto"}
-        resp = client.messages.create(model=model, system=SYSTEM, tools=tools, tool_choice=tool_choice,
+        resp = client.messages.create(model=model, system=system, tools=tools, tool_choice=tool_choice,
                                       max_tokens=4000, messages=msgs)
         stop_reason = getattr(resp, "stop_reason", None)   # "max_tokens" means the answer was cut off
         tokens_in += resp.usage.input_tokens
@@ -111,7 +113,7 @@ async def investigate(client, call_tool, tools: list[dict], question: str = QUES
 
         text = "".join(b.text for b in resp.content if b.type == "text")
         try:                                            # the model is done: validate its answer
-            diagnosis = Diagnosis.model_validate_json(extract_json(text))
+            diagnosis = schema.model_validate_json(extract_json(text))
             break
         except ValidationError as e:
             if fixed_once:
@@ -133,7 +135,8 @@ async def investigate(client, call_tool, tools: list[dict], question: str = QUES
     }
 
 
-async def run(question: str, model: str) -> dict:
+async def run(question: str, model: str, system: str = SYSTEM, schema: type[BaseModel] = Diagnosis,
+              max_calls: int = MAX_TOOL_CALLS) -> dict:
     from anthropic import Anthropic
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
@@ -149,7 +152,7 @@ async def run(question: str, model: str) -> dict:
             res = await session.call_tool(name, args)
             return "\n".join(getattr(c, "text", "") for c in res.content)   # one block per row: join them
 
-        return await investigate(Anthropic(), call_tool, tools, question, model)
+        return await investigate(Anthropic(), call_tool, tools, question, model, max_calls, system, schema)
 
 
 def main() -> None:

@@ -1,0 +1,7 @@
+# Minimal, Linux-installable set for CI (requirements.txt was frozen on Windows and has more).
+numpy
+pandas
+pyarrow
+duckdb
+pydantic
+pytest

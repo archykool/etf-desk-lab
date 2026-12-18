@@ -1,0 +1,43 @@
+# Lab 7 · Step 2.10  CI: every push and pull request runs the tests and the performance gate.
+# AI-written code goes through exactly the same gate.
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+
+      - name: Install
+        run: pip install -r requirements-ci.txt
+
+      - name: Unit tests (engine, alerts, agent loop, permission boundary)
+        run: pytest -q
+
+      - name: Performance gate - absolute (catches disasters)
+        run: python tests/perf_gate.py --max-p99-us 300
+
+      # On pull requests only: time the target branch on this same machine, then compare.
+      - name: Check out the target branch for a baseline
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.base_ref }}
+          path: base
+
+      - name: Performance gate - relative to the target branch (catches slow regressions)
+        if: github.event_name == 'pull_request'
+        run: |
+          python tests/perf_gate.py --code-dir base --out base.json
+          python tests/perf_gate.py --baseline base.json --max-ratio 1.5

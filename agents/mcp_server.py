@@ -141,6 +141,14 @@ def run_sql(query: str) -> list[dict]:
 
 @server.tool()
 @audited
+def get_recon_breaks() -> list[dict]:
+    """End-of-day reconciliation breaks (one row per mismatch): kind (POSITION / BASKET / NAV), item,
+    ours, theirs, diff (ours minus theirs; bp for NAV), reason code, counterparty, day."""
+    return rows("select * from recon_breaks order by kind, item")
+
+
+@server.tool()
+@audited
 def request_restart_replayer(reason: str) -> list[dict]:
     """Ask a human to restart the market-data replayer. This does NOT restart anything:
     it files a request that an engineer must approve with agents/approve.py."""

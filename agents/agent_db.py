@@ -12,7 +12,7 @@ from pathlib import Path
 
 import duckdb
 
-AGENT_TABLES = ["ticks", "inav", "alerts"]          # allow-list; anything else is invisible
+AGENT_TABLES = ["ticks", "inav", "alerts", "recon_breaks"]   # allow-list; anything else is invisible
 SNAP_DIR = Path("data/snap")
 
 
